@@ -4,7 +4,13 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import _ from "lodash";
 import errs from "../lib/error.js";
-import { assertAccessListRenderable, assertHostRenderable, isTokenSafe, unsafeValueError } from "../lib/nginx-values.js";
+import { locationUpstream, streamUpstream } from "../lib/nginx-upstream.js";
+import {
+	assertAccessListRenderable,
+	assertHostRenderable,
+	isTokenSafe,
+	unsafeValueError,
+} from "../lib/nginx-values.js";
 import utils from "../lib/utils.js";
 import { debug, nginx as logger } from "../logger.js";
 import accessListModel from "../models/access_list.js";
@@ -158,14 +164,18 @@ const internalNginx = {
 	/**
 	 * Generates custom locations
 	 * @param   {Object}  host
-	 * @returns {Promise}
+	 * @returns {Promise<{locations: String, upstreams: String}>}
 	 */
 	renderLocations: (host) => {
 		return new Promise((resolve, reject) => {
 			let template;
+			let upstreamTemplate;
 
 			try {
 				template = fs.readFileSync(`${__dirname}/../templates/_location.conf`, { encoding: "utf8" });
+				upstreamTemplate = fs.readFileSync(`${__dirname}/../templates/_location_upstream.conf`, {
+					encoding: "utf8",
+				});
 			} catch (err) {
 				reject(new errs.ConfigurationError(err.message));
 				return;
@@ -173,6 +183,7 @@ const internalNginx = {
 
 			const renderEngine = utils.getRenderEngine();
 			let renderedLocations = "";
+			let renderedUpstreams = "";
 
 			const locationRendering = async () => {
 				for (let i = 0; i < host.locations.length; i++) {
@@ -231,12 +242,21 @@ const internalNginx = {
 						locationCopy.forward_path = `/${splitted.join("/")}`;
 					}
 
+					Object.assign(
+						locationCopy,
+						locationUpstream(locationCopy, {
+							name: `proxy_host_${host.id}_location_${i}`,
+							server_config: host.advanced_config,
+						}),
+					);
+
 					renderedLocations += await renderEngine.parseAndRender(template, locationCopy);
+					renderedUpstreams += await renderEngine.parseAndRender(upstreamTemplate, locationCopy);
 				}
 			};
 
 			locationRendering()
-				.then(() => resolve(renderedLocations))
+				.then(() => resolve({ locations: renderedLocations, upstreams: renderedUpstreams }))
 				.catch(reject);
 		});
 	},
@@ -290,6 +310,10 @@ const internalNginx = {
 				host.forward_scheme = "$scheme";
 			}
 
+			if (nice_host_type === "stream") {
+				Object.assign(host, streamUpstream(host.forwarding_host));
+			}
+
 			// A stream forwarding to an IPv6 literal must have the address wrapped in
 			// square brackets before nginx appends ":<port>". Without the brackets nginx
 			// reads the trailing ":<port>" as part of the address and rejects the upstream
@@ -301,8 +325,9 @@ const internalNginx = {
 			if (host.locations) {
 				//logger.info ('host.locations = ' + JSON.stringify(host.locations, null, 2));
 				origLocations = [].concat(host.locations);
-				locationsPromise = internalNginx.renderLocations(host).then((renderedLocations) => {
-					host.locations = renderedLocations;
+				locationsPromise = internalNginx.renderLocations(host).then((rendered) => {
+					host.locations = rendered.locations;
+					host.location_upstreams = rendered.upstreams;
 				});
 
 				// Allow someone who is using / custom location path to use it, and skip the default / location
