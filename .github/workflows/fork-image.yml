@@ -1,0 +1,115 @@
+# Only for this fork: upstream builds with Jenkins and has no image workflow.
+#
+# A push to a work branch publishes a test image  ghcr.io/<owner>/nginx-proxy-manager:sha-<commit>
+# A tag such as v2.17.1-fork.1 publishes          ghcr.io/<owner>/nginx-proxy-manager:2.17.1-fork.1
+name: 'Fork image'
+on:
+  push:
+    branches: ['fork', 'claude/**']
+    tags: ['v*-fork.*']
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: fork-image-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE: ghcr.io/${{ github.repository_owner }}/nginx-proxy-manager
+  BASE_IMAGE: nginxproxymanager/nginx-full:certbot-node
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Version
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+            TAG="$VERSION"
+          else
+            VERSION="$(cat .version)-fork.${GITHUB_SHA::7}"
+            TAG="sha-${GITHUB_SHA::7}"
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          # Shown in the admin interface
+          jq --tab --arg v "$VERSION" '.version = $v' backend/package.json > package.tmp
+          mv package.tmp backend/package.json
+
+      - name: Backend tests
+        run: |
+          docker run --rm -v "$PWD/backend:/app" -w /app "$BASE_IMAGE" \
+            sh -c 'yarn install --frozen-lockfile && yarn lint . && yarn test && yarn validate-schema; rc=$?; rm -rf node_modules; exit $rc'
+
+      - name: Frontend tests and build
+        run: ./scripts/ci/frontend-build
+
+      - name: Build image
+        run: |
+          docker build --pull -f docker/Dockerfile -t "$IMAGE:$TAG" \
+            --build-arg TARGETPLATFORM=linux/amd64 \
+            --build-arg BUILD_VERSION="$VERSION" \
+            --build-arg BUILD_COMMIT="${GITHUB_SHA::7}" \
+            --build-arg BUILD_DATE="$(date '+%Y-%m-%d %T %Z')" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            .
+
+      - name: Forwarded headers
+        run: python3 test/host-header-smoke.py "$IMAGE:$TAG"
+
+      - name: Starts while the upstream containers are missing
+        run: |
+          docker network create smoke
+          docker run -d --name smoke --network smoke -e DISABLE_IPV6=true -e IP_RANGES_FETCH_ENABLED=false \
+            -e INITIAL_ADMIN_EMAIL=smoke@example.com -e INITIAL_ADMIN_PASSWORD=smoke-test-only \
+            -v smoke_data:/data -v smoke_le:/etc/letsencrypt "$IMAGE:$TAG"
+          wait_up() {
+            for _ in $(seq 60); do
+              docker exec smoke curl -sf http://127.0.0.1:81/api/ > /dev/null && return
+              sleep 1
+            done
+            docker logs smoke
+            return 1
+          }
+          wait_up
+          docker exec -i smoke bash -e <<'EOS'
+          api=http://127.0.0.1:81/api
+          token=$(curl -sf $api/tokens -H 'content-type: application/json' \
+            -d '{"identity":"smoke@example.com","secret":"smoke-test-only"}' | jq -r .token)
+          post() {
+            curl -sf "$api/$1" -H "Authorization: Bearer $token" -H 'content-type: application/json' -d "$2" > /dev/null
+          }
+          post nginx/proxy-hosts '{"domain_names":["smoke.test"],"forward_scheme":"http","forward_host":"missing","forward_port":80,
+            "locations":[{"path":"/a","forward_scheme":"http","forward_host":"missing","forward_port":80},
+                         {"path":"/b","forward_scheme":"http","forward_host":"missing","forward_port":80,"forward_path":"/c"}]}'
+          post nginx/streams '{"incoming_port":2222,"forwarding_host":"missing","forwarding_port":22,"tcp_forwarding":true,"udp_forwarding":true}'
+          EOS
+          docker restart -t 5 smoke
+          wait_up
+          for path in / /a /b; do
+            code=$(docker exec smoke curl -s -o /dev/null -w '%{http_code}' -H 'Host: smoke.test' "http://127.0.0.1$path")
+            echo "$path $code"
+            [ "$code" = 502 ]
+          done
+          docker exec smoke test -f /data/nginx/stream/1.conf
+          docker exec smoke nginx -t
+
+      - name: Publish
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # A released tag must keep meaning the same image
+          if [ "$GITHUB_REF_TYPE" = "tag" ] && docker manifest inspect "$IMAGE:$TAG" > /dev/null 2>&1; then
+            echo "$IMAGE:$TAG is already published" >&2
+            exit 1
+          fi
+          docker push "$IMAGE:$TAG"
+          echo "Published \`$IMAGE:$TAG\`" >> "$GITHUB_STEP_SUMMARY"
