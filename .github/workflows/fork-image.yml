@@ -1,12 +1,16 @@
 # Only for this fork: upstream builds with Jenkins and has no image workflow.
 #
-# A push to a work branch publishes a test image  ghcr.io/<owner>/nginx-proxy-manager:sha-<commit>
-# A tag such as v2.17.1-fork.1 publishes          ghcr.io/<owner>/nginx-proxy-manager:2.17.1-fork.1
+# Every push publishes      ghcr.io/<owner>/nginx-proxy-manager:sha-<commit>
+# and, the first time a version is seen,
+#                           ghcr.io/<owner>/nginx-proxy-manager:<.version>-fork.<.fork-version>
+#
+# To release: raise the number in .fork-version (back to 1 after merging a new upstream version).
+# A published version is never replaced, and there is no "latest": this is a reverse proxy, the
+# server should only change version on purpose.
 name: 'Fork image'
 on:
   push:
     branches: ['fork', 'claude/**']
-    tags: ['v*-fork.*']
 
 permissions:
   contents: read
@@ -28,14 +32,26 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Version
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            VERSION="${GITHUB_REF_NAME#v}"
-            TAG="$VERSION"
+          VERSION="$(cat .version)-fork.$(cat .fork-version)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$ ]]
+          TAG="sha-${GITHUB_SHA::7}"
+
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if out=$(docker manifest inspect "$IMAGE:$VERSION" 2>&1); then
+            echo "$VERSION is already published, only publishing $TAG"
+            VERSION="$VERSION-$TAG"
+          elif grep -qiE 'manifest unknown|no such manifest' <<< "$out"; then
+            echo "RELEASE=$VERSION" >> "$GITHUB_ENV"
           else
-            VERSION="$(cat .version)-fork.${GITHUB_SHA::7}"
-            TAG="sha-${GITHUB_SHA::7}"
+            # Don't guess: a release could be overwritten
+            echo "$out" >&2
+            exit 1
           fi
+          docker logout ghcr.io
+
           echo "VERSION=$VERSION" >> "$GITHUB_ENV"
           echo "TAG=$TAG" >> "$GITHUB_ENV"
           # Shown in the admin interface
@@ -106,10 +122,8 @@ jobs:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          # A released tag must keep meaning the same image
-          if [ "$GITHUB_REF_TYPE" = "tag" ] && docker manifest inspect "$IMAGE:$TAG" > /dev/null 2>&1; then
-            echo "$IMAGE:$TAG is already published" >&2
-            exit 1
-          fi
-          docker push "$IMAGE:$TAG"
-          echo "Published \`$IMAGE:$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          for tag in "$TAG" ${RELEASE:-}; do
+            docker tag "$IMAGE:$TAG" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+            echo "Published \`$IMAGE:$tag\`" >> "$GITHUB_STEP_SUMMARY"
+          done
